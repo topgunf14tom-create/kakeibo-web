@@ -40,6 +40,7 @@ const S = {
   stats: { type: "month", anchor: today(), member: null, shareMode: false, cat: null, tx: [], inc: [], priv: [], prev: null, lastYear: null, review: null, bar: null },
   book: "", priv: [], memberBudgets: {}, furusato: {}, assets: null,
   events: [], loans: [], payslips: [], anomalies: null,
+  inbox: [], storeRules: {}, trips: {}, annuals: [], lifeplan: null,
   settle: { month: new Date(new Date().getFullYear(), new Date().getMonth(), 1), tx: [], records: [], all: [], closes: {}, carry: {}, carryKey: "" },
   authTab: "login", modal: null, busy: false, error: "", reviewBusy: false,
   page: null, recurring: [],
@@ -60,6 +61,9 @@ const txToMap = (t) => ({
   // Android で付けた項目も消さずに残す（特別費・取り込み元・精算済み・イベント・保証期限）
   special: !t.isIncome && !!t.special, source: t.source ?? "", reimbursed: !!t.reimbursed,
   eventId: t.isIncome ? null : t.eventId || null, warrantyUntil: t.isIncome ? null : t.warrantyUntil || null,
+  // 外貨（通貨・外貨の金額・レート・カードの手数料%）
+  currency: !t.isIncome && C.isForeign(t) ? t.currency : null, foreignAmount: !t.isIncome && C.isForeign(t) ? Number(t.foreignAmount) || 0 : null,
+  rate: !t.isIncome && C.isForeign(t) ? Number(t.rate) || 0 : null, feePct: !t.isIncome && C.isForeign(t) && Number(t.feePct) ? Number(t.feePct) : null,
 });
 
 let toastTimer;
@@ -108,10 +112,11 @@ function subscribeHousehold() {
   sub("usage", () => onSnapshot(doc(db, "households", S.hid, "meta", "aiUsage"), (s) => { S.usage = C.normalizeUsage(s.data(), today()); render(); }));
   sub("budgets", () => onSnapshot(col("budgets"), (s) => { S.budgets = s.docs.map((d) => ({ month: d.id, ...d.data() })); render(); }));
   sub("rules", () => onSnapshot(col("rules"), (s) => {
-    S.rules = {}; S.renames = {};
+    S.rules = {}; S.renames = {}; S.storeRules = {};
     s.docs.forEach((d) => {
       const r = d.data();
       if ((r.type ?? "category") === "category" && r.category) S.rules[r.keyword] = r.category;
+      if (r.type === "store" && r.category) S.storeRules[r.keyword] = r.category;
       if (r.type === "rename" && r.value) S.renames[r.keyword] = r.value;
     });
   }));
@@ -137,9 +142,18 @@ function subscribeHousehold() {
     render();
   }));
   // 月末・月初は、精算する月を最初から表示しておく
+  sub("inbox", () => onSnapshot(query(col("inbox"), where("status", "==", "pending")), (s) => {
+    S.inbox = s.docs.map((d) => C.inboxFromDoc(d.id, d.data())).sort((a, b) => b.date - a.date);
+    render();
+  }, () => { S.inbox = []; }));
+  sub("annuals", () => onSnapshot(col("annuals"), (s) => { S.annuals = s.docs.map((d) => ({ id: d.id, ...d.data() })); render(); }));
+  sub("lifeplan", () => onSnapshot(doc(db, "households", S.hid, "meta", "lifeplan"), (s) => { S.lifeplan = s.data() ?? null; render(); }));
   const target = settleTarget();
   if (target) S.settle.month = target;
   subscribeMonth(); subscribeStats(); subscribeSettle();
+  // 通知のトークンの確認と、URL の # で開く画面（通知・ホーム画面のショートカット）
+  refreshPush();
+  setTimeout(handleHash, 400);
 }
 
 function rangeQuery(name, start, end) {
@@ -366,7 +380,7 @@ function txRow(t) {
   const c = S.cats.get(t.category);
   const sp = C.splitOf(t).mode;
   const tag = t.isIncome ? "" : t.business ? (t.reimbursed ? "会社経費（精算済み）" : "会社経費") : t.onlyMe ? "" : sp !== "default" ? C.splitLabel(sp) : "";
-  const sub = [t.fullAmount ? `全体 ${C.yen(t.fullAmount)}のうち` : "", c.label, t.onlyMe ? "🔒自分だけ" : "", t.special ? "特別費" : "", tag, t.payment, t.memo, t.createdByName ? `記録 ${t.createdByName}` : ""].filter(Boolean).join("／");
+  const sub = [t.fullAmount ? `全体 ${C.yen(t.fullAmount)}のうち` : "", c.label, C.isForeign(t) ? `${t.currency} ${t.foreignAmount}` : "", t.onlyMe ? "🔒自分だけ" : "", t.special ? "特別費" : "", tag, t.payment, t.memo, t.createdByName ? `記録 ${t.createdByName}` : ""].filter(Boolean).join("／");
   const band = payerColor(t);
   return `<button class="tx" data-act="edit" data-id="${t.id}" data-income="${t.isIncome ? 1 : 0}">
     <i class="band" style="background:${band || "transparent"}"></i>
@@ -448,6 +462,7 @@ function viewRecord() {
       <button class="outline" data-act="quick">🎤 ひとことで入力</button>
     </div>
     ${today().getDate() <= 5 ? `<div class="slips"><button class="slip" data-act="openPage" data-v="report"><i></i><span class="grow"><b>${addMonthsD(today(), -1).getMonth() + 1}月のレポートができました</b><span class="small muted">支出・前月比・多かったカテゴリ・予算超え</span></span><span class="open">開く</span></button></div>` : ""}
+    ${(() => { const s = [inboxSlip(), annualSlip()].filter(Boolean); return s.length ? `<div class="slips">${s.join("")}</div>` : ""; })()}
     ${anomalyHtml()}
     ${settleNote ? `<div class="slips">${settleNote}</div>` : ""}
     ${goal ? goalCard(goal, false) : ""}
@@ -657,10 +672,13 @@ function viewMore() {
           ["furusato", "🏯", "ふるさと納税", "自分の上限の目安と残り枠、家族の寄附"],
           ["events", "🎉", "イベント別の予算", "新婚旅行・引越し・顔合わせなどの予算と実績"], ["lifeplan", "📈", "ライフプランの見通し", "資産と貯蓄ペース、イベントの予定から数年先の残高"],
           ["report", "📊", "毎月のレポート", "前の月のまとめ"], ["payslips", "🧾", "給与明細", "写真・PDFから読み取り（自分だけ）"],
-          ["loans", "🤝", "友人との貸し借り", "立て替えた・借りたお金（自分だけ）"], ["warranty", "🛡️", "保証書・保証期限", "家電などの保証期限の一覧"]]
+          ["loans", "🤝", "友人との貸し借り", "立て替えた・借りたお金（自分だけ）"], ["warranty", "🛡️", "保証書・保証期限", "家電などの保証期限の一覧"],
+          ["inbox", "📥", `確認待ち${inboxShown().length ? `（${inboxShown().length}件）` : ""}`, "カード・注文・スマホから取り込んだ明細の登録"], ["applepay", "📱", "iPhone の Apple Pay から取り込む", "ショートカットで Suica・PASMO の利用を確認待ちに"],
+          ["business", "💼", "会社経費の精算書", "月ごとの会社経費と出張手当をPDF・Excelに"], ["annuals", "📅", "年払い・大きな支払いの予定", "自動車税・車検・保険・年会費と毎月の積立"],
+          ["items", "🔍", "商品の検索と値段の比較", "レシートの品目から、どの店でいくらだったか"], ["export", "📤", "書き出し・バックアップ", "明細と収入をCSV（Excel）で"]]
           .map(([k, i, t, d]) => `<button data-act="openPage" data-v="${k}"><span class="mi">${i}</span><span class="grow"><b>${t}</b><span class="tiny muted">${d}</span></span><span class="muted">›</span></button>`).join("")}
       </div>
-      <div class="tiny muted">カード明細・通販の自動取り込みと出張手当はAndroidアプリで行います。</div>
+      <div class="tiny muted">カード明細と注文の照合・AIでの読み取り・出張手当の判定は、Androidアプリと連携スクリプトで行います。確認待ちの登録はここでもできます。</div>
     </div>
 
     <div class="row"><h3>🎯 貯金目標</h3><button class="text" data-act="addGoal">＋ 追加</button></div>
@@ -680,6 +698,8 @@ function viewMore() {
       ${u.blockedDay === C.ymd(today()) ? `<div class="bad small">⚠ Googleの無料枠の上限に達したため、今日はAIを止めています</div><button class="outline small" data-act="unblockAi">停止を解除して、もう一度試す</button>` : ""}
       ${!recaptchaSiteKey ? `<div class="warn small">このWeb版はAIの設定（reCAPTCHA）がまだのため、レシートは手入力になります。</div>` : ""}
     </div>
+
+    ${pushCard()}
 
     ${themeCard()}
 
@@ -728,6 +748,7 @@ function viewModal() {
       <div class="row"><h2>${m.id ? "明細を編集" : "手入力で追加"}</h2><button class="text" data-act="close">✕</button></div>
       ${m.id ? "" : `<div class="seg"><button data-act="kind" data-v="0" class="${m.income ? "" : "on"}">支出</button><button data-act="kind" data-v="1" class="${m.income ? "on" : ""}">収入</button></div>`}
       <label>金額（円）<input data-bind="amount" inputmode="numeric" value="${m.amount ?? ""}" class="bigin"></label>
+      ${currencyHtml(m)}
       ${catChips(cats, m.category, "pickCat")}
       <label>日付<input type="date" data-bind="date" value="${m.date}"></label>
       <label>${m.income ? "入金元" : "店名"}<input data-bind="store" value="${esc(m.store ?? "")}"></label>
@@ -782,6 +803,8 @@ function viewModal() {
   if (m.type === "loan") return viewLoanModal(m);
   if (m.type === "payslip") return viewPayslipModal(m);
   if (m.type === "rec") return viewRecurringModal(m);
+  if (m.type === "inboxReg") return viewInboxRegModal(m);
+  if (m.type === "annual") return viewAnnualModal(m);
   if (m.type === "goal") {
     return `<div class="modal"><div class="sheet stack">
       <div class="row"><h2>貯金目標を追加</h2><button class="text" data-act="close">✕</button></div>
@@ -808,10 +831,20 @@ function openPage(type) {
   else if (type === "medical") { S.page = { type, year: today().getFullYear(), reimbursed: "", rows: null }; loadMedical(); }
   else if (type === "furusato") { S.page = { type, year: today().getFullYear(), form: null, rows: null }; loadFurusato(); }
   else if (type === "events") { S.page = { type }; loadEventSpent(); }
-  else if (type === "lifeplan") { S.page = { type, start: S.assets?.net != null ? String(S.assets.net) : "", saving: "", years: 5 }; loadEventSpent(); loadSaving(); }
+  else if (type === "lifeplan") {
+    const h = { ...HOUSE_DEFAULT, ...(S.lifeplan?.house ?? {}) };
+    S.page = { type, start: S.assets?.net != null ? String(S.assets.net) : "", saving: "", years: h.enabled ? 10 : 5, house: Object.fromEntries(Object.entries(h).map(([k, v]) => [k, typeof v === "boolean" ? v : String(v)])) };
+    loadEventSpent(); loadSaving();
+  }
   else if (type === "report") { S.page = { type, month: C.ym(addMonthsD(today(), -1)), rep: null }; loadReport(); }
   else if (type === "warranty") { S.page = { type, rows: null }; loadWarranty(); }
   else if (type === "payslips") { S.page = { type, year: today().getFullYear() }; }
+  else if (type === "inbox") { S.page = { type, txns: null, recent: null }; loadInboxExtras(); }
+  else if (type === "applepay") { S.page = { type, loaded: false }; loadApplePay(); }
+  else if (type === "business") { S.page = { type, month: C.ym(today()), rep: null }; loadBusiness(); }
+  else if (type === "annuals") { S.page = { type, cands: null }; loadAnnualCandidates(); }
+  else if (type === "items") { S.page = { type, q: "", receipts: null }; loadReceipts(); }
+  else if (type === "export") { S.page = { type, range: "year", from: "", to: "" }; }
   else S.page = { type };
   render(); window.scrollTo(0, 0);
 }
@@ -831,6 +864,12 @@ function viewPage() {
   if (p.type === "loans") return viewLoansPage();
   if (p.type === "warranty") return viewWarrantyPage(p);
   if (p.type === "payslips") return viewPayslipsPage(p);
+  if (p.type === "inbox") return viewInboxPage(p);
+  if (p.type === "applepay") return viewApplePayPage(p);
+  if (p.type === "business") return viewBusinessPage(p);
+  if (p.type === "annuals") return viewAnnualsPage(p);
+  if (p.type === "items") return viewItemsPage(p);
+  if (p.type === "export") return viewExportPage(p);
   return "";
 }
 
@@ -1512,7 +1551,9 @@ async function loadSaving() {
 }
 
 function viewLifePlan(p) {
-  const pts = C.lifePlan(num(p.start) || 0, num(p.saving) || 0, C.ym(today()), p.years * 12, S.events, S.eventSpent ?? {});
+  const base = C.lifePlan(num(p.start) || 0, num(p.saving) || 0, C.ym(today()), p.years * 12, S.events, S.eventSpent ?? {});
+  const h = houseOf(p.house);
+  const pts = p.house?.enabled && h.buyMonth && h.loan > 0 ? C.withHouse(base, h, houseSchedule(h)) : base;
   const last = pts.at(-1);
   const low = pts.reduce((a, x) => (x.balance < a.balance ? x : a), pts[0]);
   return `${pageHead("ライフプランの見通し")}
@@ -1520,7 +1561,7 @@ function viewLifePlan(p) {
     <div class="card stack">
       <label>今の資産（円）<input data-pbind="start" data-rerender="1" inputmode="numeric" value="${esc(p.start)}"><span class="tiny muted">${S.assets?.net != null ? `資産タブの純資産 ${C.yen(S.assets.net)}` : "資産タブのデータがあると自動で入ります"}</span></label>
       <label>毎月の貯蓄（円）<input data-pbind="saving" data-rerender="1" inputmode="numeric" value="${esc(p.saving)}"><span class="tiny muted">${p.recent != null ? `直近3か月のふたりの 収入−支出 の平均は ${C.yen(p.recent)}` : "計算中…"}</span></label>
-      <div class="chips">${[3, 5, 10].map((y) => `<button data-act="planYears" data-v="${y}" class="${p.years === y ? "on" : ""}">${y}年</button>`).join("")}</div>
+      <div class="chips">${[3, 5, 10, 20, 35].map((y) => `<button data-act="planYears" data-v="${y}" class="${p.years === y ? "on" : ""}">${y}年</button>`).join("")}</div>
     </div>
     <div class="card">
       <div class="small muted">${last.month.replace("-", "年")}月の見込み</div>
@@ -1529,7 +1570,8 @@ function viewLifePlan(p) {
       ${low.balance < (num(p.start) || 0) ? `<div class="small">いちばん少なくなるのは ${low.month.replace("-", "年")}月の ${C.yen(low.balance)}</div>` : ""}
     </div>
     ${pts.some((x) => x.events.length) ? `<h3>予定の出費</h3><div class="card">${pts.filter((x) => x.events.length).map((x) => `<div class="row small"><span class="grow">${x.month.replace("-", "年")}月<span class="tiny muted">　${esc(x.events.join("、"))} のあと</span></span><b class="num">${C.yen(x.balance)}</b></div>`).join("")}</div>` : ""}
-    <h3>1年ごと</h3><div class="card">${pts.filter((x, i) => x.month.endsWith("-12") || i === pts.length - 1).map((x) => `<div class="row small"><span>${x.month.replace("-", "年")}月</span><b class="num">${C.yen(x.balance)}</b></div>`).join("")}</div>`;
+    <h3>1年ごと</h3><div class="card">${pts.filter((x, i) => x.month.endsWith("-12") || i === pts.length - 1).map((x) => `<div class="row small"><span>${x.month.replace("-", "年")}月</span><b class="num">${C.yen(x.balance)}</b></div>`).join("")}</div>
+    ${houseHtml(p)}`;
 }
 
 // ---------- 6. 毎月のレポート ----------
@@ -1739,12 +1781,21 @@ document.addEventListener("input", (e) => {
   const m = S.modal;
   if (!m) return;
   if (el.dataset.bind) m[el.dataset.bind] = el.type === "checkbox" ? el.checked : el.value;
+  // 外貨：金額・レート・手数料を変えたら、円の金額をその場で計算し直す（入力中は描き直さない）
+  if (el.dataset.fx && m.currency) { recalcForeign(m); const a = document.querySelector('[data-bind="amount"]'); if (a) a.value = m.amount ?? ""; }
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && e.target.id === "itemQ") { e.preventDefault(); S.page.q = e.target.value.trim(); render(); }
 });
 
 document.addEventListener("change", (e) => {
   const el = e.target;
   if (el.dataset.act === "scan") { scanReceipt([...el.files]); el.value = ""; return; }
   if (el.dataset.act === "payslipFile") { readPayslip(el.files[0]); el.value = ""; return; }
+  if (el.dataset.act === "applePayIc") { toggleApplePayIc(el.checked); return; }
+  if (el.dataset.act === "fxCur" && S.modal) { S.modal.currency = el.value; S.modal.rate = ""; fetchRate(); return; }
+  if (el.dataset.bind === "date" && S.modal?.currency) { S.modal.date = el.value; fetchRate(); return; }
   if (el.dataset.act === "onlyMe" && S.modal) {
     const m = S.modal;
     m.onlyMe = el.checked;
@@ -1941,6 +1992,43 @@ document.addEventListener("click", async (e) => {
     }
     case "delGoal": if (confirm("この目標を削除しますか？")) task(() => deleteDoc(doc(db, "households", S.hid, "goals", el.dataset.id))); break;
     case "aiReview": makeMonthlyReview(); break;
+    // 確認待ち
+    case "inboxReg": openInboxReg(v); break;
+    case "inboxCat": m.category = v; if (!m.splitTouched) m.split = C.categorySplit(S.cats.get(v)); render(); break;
+    case "inboxSave": saveInboxReg(); break;
+    case "inboxAll": registerAllInbox(); break;
+    case "inboxDismiss": dismissInbox(v); break;
+    case "inboxMerge": mergeInbox(v, el.dataset.i); break;
+    case "inboxCancel": applyCancel(v, el.dataset.target); break;
+    // Apple Pay
+    case "copyText": navigator.clipboard?.writeText(v).then(() => toast("コピーしました"), () => toast("コピーできませんでした")); break;
+    case "saveApplePayUrl": saveApplePayUrl(); break;
+    case "testApplePay": testApplePay(); break;
+    // 会社経費
+    case "bizMonth": S.page.month = C.ym(addMonthsD(new Date(+S.page.month.slice(0, 4), +S.page.month.slice(5, 7) - 1, 1), +v)); loadBusiness(); break;
+    case "bizPrint": if (S.page?.rep) printHtml(expenseHtml(S.page.rep)); break;
+    case "bizCsv": if (S.page?.rep) downloadCsv(`会社経費_${S.page.month}.csv`, C.expenseCsv(S.page.rep, S.cats, nameOf)); break;
+    case "bizPaid": markBusinessPaid(); break;
+    // 年払い
+    case "annualEdit": openAnnualModal(v); break;
+    case "annualFromCand": { const c = (S.page?.cands ?? []).filter((x) => !S.annuals.some((a) => C.key(a.name) === C.key(x.name)))[+v]; if (c) openAnnualModal("", c); break; }
+    case "annualCat": m.category = v; render(); break;
+    case "saveAnnual": saveAnnual(); break;
+    case "delAnnual": if (confirm(`「${m.name}」を削除しますか？`)) task(() => deleteDoc(doc(col("annuals"), m.id)), () => { S.modal = null; }); break;
+    // 家の購入
+    case "houseUse": S.page.house.use = v; render(); break;
+    case "saveHouse": saveHouse(); break;
+    // 商品の検索
+    case "itemSearch": S.page.q = (document.getElementById("itemQ")?.value ?? "").trim(); render(); break;
+    // 外貨
+    case "fxOn": m.currency = "EUR"; m.feePct = store.get("kakeibo.fxFee", ""); fetchRate(); break;
+    case "fxOff": m.currency = ""; m.foreignAmount = ""; m.rate = ""; m.feePct = ""; m.rateNote = ""; render(); break;
+    // 書き出し
+    case "expRange": S.page.range = v; render(); break;
+    case "doExport": doExport(); break;
+    // 通知
+    case "pushOn": enablePush(); break;
+    case "pushOff": disablePush(); break;
   }
 });
 
@@ -1957,6 +2045,7 @@ function saveEntry() {
     recurringId: m.recurringId ?? null, isIncome: m.income, updatedAt: m.id ? Date.now() : 0,
     special: !!m.special, source: m.source ?? "", reimbursed: !!m.reimbursed,
     eventId: m.income || m.onlyMe ? "" : m.eventId ?? "", warrantyUntil: m.income ? "" : (m.warrantyUntil ?? "").replace(/\//g, "-"),
+    currency: m.income ? "" : m.currency ?? "", foreignAmount: Number(String(m.foreignAmount ?? "").replace(/,/g, "")) || 0, rate: Number(m.rate) || 0, feePct: Number(m.feePct) || 0,
   };
   if (t.split.mode === "amount" && Object.values(t.split.amounts ?? {}).reduce((a, b) => a + b, 0) > amount) { toast("相手の分が金額を超えています"); return; }
   if (!m.income && t.payment) { try { localStorage.setItem("lastPayment", t.payment); } catch { /* 覚えられなくてもよい */ } }
@@ -1980,7 +2069,7 @@ function saveEntry() {
   }
   const c = col(m.income ? "incomes" : "transactions");
   // 編集は merge で書き、Android で付けた項目（自動取り込みの元・会社経費の精算済みなど）を消さない
-  task(() => (m.id ? setDoc(doc(c, m.id), txToMap(t), { merge: true }) : addDoc(c, txToMap(t))), () => { S.modal = null; toast("保存しました"); });
+  task(() => (m.id ? setDoc(doc(c, m.id), txToMap(t), { merge: true }) : addDoc(c, txToMap(t))), () => { S.modal = null; toast("保存しました"); if (!m.id) budgetPushAfter([t]); });
 }
 
 // ---------------- レシート（Gemini） ----------------
@@ -2129,3 +2218,671 @@ ${Object.entries(budget?.categories ?? {}).map(([k, v]) => `予算 ${S.cats.get(
 if (location.hash === "#debug") Object.assign(window, { __S: S, __render: render });
 
 render();
+
+// ======================= 確認待ち（カード・注文・スマホから取り込んだ明細） =======================
+
+const inboxCtx = () => ({ rules: S.rules, storeRules: S.storeRules, cats: S.cats });
+const lineCat = (l) => C.lineCategory(l, S.rules, S.cats);
+const inboxPayerOf = (it) => C.inboxPayer(it, S.settings.cardPayers, members_(), S.user.uid);
+const inboxShown = () => { const now = Date.now(); return S.inbox.filter((i) => !C.inboxWaiting(i, now)); };
+const inboxWaitingNow = () => { const now = Date.now(); return S.inbox.filter((i) => C.inboxWaiting(i, now)); };
+/** 出張日（会社経費の推定に使う）。trips/{yyyy-MM} の編集結果＋自動判定（外した日を除く） */
+function tripDateSet() {
+  const out = new Set();
+  for (const [m, d] of Object.entries(S.trips)) {
+    if (!d) continue;
+    const known = new Set((d.days ?? []).map((x) => x.date));
+    const removed = new Set(d.removed ?? []);
+    (d.days ?? []).forEach((x) => out.add(x.date));
+    (d.autoDays ?? []).filter((x) => !known.has(x.date) && !removed.has(x.date) && String(x.date).startsWith(m)).forEach((x) => out.add(x.date));
+  }
+  return out;
+}
+const inboxBusiness = (it) => (it.kind === "purchase" || it.kind === "order") && C.looksBusiness(it.store, it.date, tripDateSet());
+const whenText = (ms) => { const d = new Date(ms); return `${d.getMonth() + 1}/${d.getDate()}(${"日月火水木金土"[d.getDay()]}) ${d.getHours()}:${C.pad2(d.getMinutes())}`; };
+
+async function loadInboxExtras() {
+  const p = S.page;
+  const items = S.inbox;
+  const months = new Set([C.ym(today()), C.ym(addMonthsD(today(), -1)), ...items.map((i) => C.ym(new Date(i.date)))]);
+  for (const m of months) {
+    if (m in S.trips) continue;
+    try { const s = await getDoc(doc(col("trips"), m)); S.trips[m] = s.exists() ? s.data() : null; } catch { S.trips[m] = null; }
+  }
+  if (items.length) {
+    const min = Math.min(...items.map((i) => i.date)), max = Math.max(...items.map((i) => i.date));
+    try {
+      const start = C.addDays(new Date(min), -7), end = C.addDays(new Date(max), 3);
+      const [tx, pr, recent] = await Promise.all([
+        getDocs(rangeQuery("transactions", start, end)),
+        getDocs(rangeQuery(privCol(), start, end)).catch(() => ({ docs: [] })),
+        getDocs(query(col("inbox"), where("date", ">=", min - 45 * 86_400_000))).catch(() => ({ docs: [] })),
+      ]);
+      p.txns = [...tx.docs.map((d) => txFromDoc(d, false)), ...pr.docs.map(privFromDoc)];
+      p.recent = recent.docs.map((d) => C.inboxFromDoc(d.id, d.data()));
+    } catch (e) { console.error(e); p.txns = []; p.recent = []; }
+  } else { p.txns = []; p.recent = []; }
+  render();
+}
+
+function viewInboxPage(p) {
+  const items = inboxShown(), waiting = inboxWaitingNow();
+  const dups = C.possibleDuplicates(items);
+  const easy = items.filter((i) => (i.kind === "purchase" || i.kind === "order") && !dups.has(i.id) && i.amount > 0)
+    .map((i) => [i, C.guessInboxCategory(i, inboxCtx())]).filter(([, c]) => c);
+  const all = [...(p.recent ?? []), ...S.inbox].filter((x, i, a) => a.findIndex((y) => y.id === x.id) === i);
+  const pairs = C.pairCancels(all);
+  return `${pageHead("確認待ち")}
+    <p class="tiny muted">カードの利用通知・ネットの注文メール・スマホ（PayPay・Suica・Apple Pay）から自動で取り込んだ明細です。カテゴリと負担を確かめて登録してください。</p>
+    ${waiting.length ? `<p class="tiny muted">⏳ 照合・読み取り待ち ${waiting.length}件（${esc(waiting.slice(0, 5).map((w) => (w.store || C.sourceLabel(w)) + (w.amount > 0 ? " " + C.yen(w.amount) : "")).join("、"))}${waiting.length > 5 ? " ほか" : ""}）。Android アプリを開くと、カード明細との結び付けやAIでの読み取りが進みます。</p>` : ""}
+    ${easy.length >= 2 ? `<button class="primary" data-act="inboxAll" ${S.busy ? "disabled" : ""}>カテゴリが分かる${easy.length}件をまとめて登録</button>` : ""}
+    ${items.length ? items.map((i) => inboxCard(i, dups.has(i.id), pairs, p)).join("") : `<div class="blank"><b>確認待ちはありません ✓</b></div>`}
+    <button class="text small" data-act="openPage" data-v="applepay">📱 iPhone の Apple Pay から取り込む設定</button>`;
+}
+
+function inboxCard(it, dup, pairs, p) {
+  const guess = C.guessInboxCategory(it, inboxCtx());
+  const business = inboxBusiness(it);
+  const refund = it.kind === "refund";
+  const payerShown = C.CARD_SOURCES.includes(it.source) || C.fromPhone(it);
+  const sub = [whenText(it.date), it.card && it.source !== "applepay" ? it.card : it.source !== "smbc" ? C.sourceLabel(it) : "", payerShown && members_().length > 1 ? `${nameOf(inboxPayerOf(it))}が払った分` : ""].filter(Boolean).join("／");
+  const amount = it.kind === "cancel" ? `取消 −${C.yen(it.amount)}` : refund ? `返金 −${C.yen(it.amount)}` : it.kind === "income" ? `+${C.yen(it.amount)}` : it.amount ? C.yen(it.amount) : "金額不明";
+  const tags = [
+    guess && !it.lines.length ? `推定：${S.cats.get(guess).emoji}${S.cats.get(guess).label}` : "", business ? "会社経費かも" : "",
+    dup ? "⚠ 数分前に同じ金額の承認あり（二重承認かも）" : "", it.kind === "order" && !it.link ? "カード明細が見つかりません（ポイント・ギフト券や別の支払い方法？）" : "",
+    refund ? "元の明細を減らす形で、マイナスの支出として記録します" : "", it.note,
+  ].filter(Boolean);
+  let actions;
+  if (it.kind === "cancel") {
+    const target = pairs.find(([, c]) => c.id === it.id)?.[0];
+    actions = `<div class="small">${!target ? "対応する元の明細が見つかりません。" : target.status === "registered" ? `${whenText(target.date)} に登録した明細を削除します。` : `元の明細（${whenText(target.date)}）と一緒に片付けます。`}</div>
+      <div class="row" style="justify-content:flex-start;gap:8px"><button class="primary small" data-act="inboxCancel" data-v="${it.id}" data-target="${target?.id ?? ""}">${target?.status === "registered" ? "明細を削除" : "片付ける"}</button></div>`;
+  } else {
+    const cands = p.txns ? C.receiptMatches(it, p.txns) : [];
+    actions = `${cands.map((c, i) => `<button class="outline small wrapbtn" data-act="inboxMerge" data-v="${it.id}" data-i="${i}">登録済みとまとめる（${esc(c.label)}）</button>`).join("")}
+      <div class="row" style="justify-content:flex-start;gap:8px"><button class="primary small" data-act="inboxReg" data-v="${it.id}">登録…</button><button class="text small" data-act="inboxDismiss" data-v="${it.id}">除外</button></div>`;
+  }
+  return `<div class="card stack" style="gap:4px">
+    <div class="row"><span class="grow"><b class="ellipsis">${esc(it.store || "店名なし")}</b><span class="tiny muted">${esc(sub)}</span></span><b class="num ${it.kind === "cancel" || refund ? "bad" : ""}">${amount}</b></div>
+    ${it.lines.slice(0, 4).map((l) => { const c = S.cats.get(lineCat(l)); return `<div class="tiny ellipsis">・${esc(l.name.slice(0, 40))}　${c.emoji}${esc(c.label)}</div>`; }).join("")}
+    ${it.lines.length > 4 ? `<div class="tiny muted">ほか${it.lines.length - 4}点</div>` : ""}
+    ${tags.length ? `<div class="tiny">${esc(tags.join("／"))}</div>` : ""}
+    ${actions}</div>`;
+}
+
+/** 記録タブのお知らせ：確認待ちの件数 */
+function inboxSlip() {
+  const n = inboxShown().length;
+  if (!n) return "";
+  return slip(`確認待ちが${n}件あります`, "カード・注文・スマホから取り込んだ明細。カテゴリを確かめて登録", "openPage", "inbox", n >= 5);
+}
+
+function openInboxReg(id) {
+  const it = S.inbox.find((x) => x.id === id);
+  if (!it) return;
+  const income = it.kind === "income";
+  const category = C.guessInboxCategory(it, inboxCtx()) ?? (income ? "POINT_CASHBACK" : "");
+  S.modal = {
+    type: "inboxReg", id, store: it.store.includes("加盟店") ? "" : it.store, amountText: it.amount > 0 ? String(it.amount) : "", category,
+    useLines: it.lines.length > 0, business: inboxBusiness(it), special: false, onlyMe: false,
+    split: category ? C.categorySplit(S.cats.get(category)) : { mode: "default" }, splitTouched: false, paidBy: inboxPayerOf(it),
+  };
+  render();
+}
+
+/** チェックボックスの行（題と、その下の説明） */
+const checkRow = (bind, title, hint, checked, rerender = false) =>
+  `<label class="check check2"><input type="checkbox" data-bind="${bind}" ${rerender ? 'data-rerender="1"' : ""} ${checked ? "checked" : ""}><span class="grow"><span>${title}</span>${hint ? `<span class="tiny muted" style="display:block">${hint}</span>` : ""}</span></label>`;
+
+function viewInboxRegModal(m) {
+  const it = S.inbox.find((x) => x.id === m.id);
+  if (!it) return "";
+  const income = it.kind === "income", refund = it.kind === "refund";
+  const amount = it.amount > 0 ? it.amount : num(m.amountText) || 0;
+  const hasLines = it.lines.length > 0;
+  const groups = hasLines ? C.lineGroups(it.lines, amount, m.category || C.OTHER_ID, lineCat) : [];
+  const mine = inboxPayerOf(it) === S.user.uid;
+  return `<div class="modal"><div class="sheet stack">
+    <div class="row"><h2>${refund ? `返金 ${C.yen(amount)} を記録` : `${C.yen(amount)} を登録`}</h2><button class="text" data-act="close">✕</button></div>
+    <label>${income ? "入金元" : "店名（「Visa加盟店」は書き換えると分かりやすい）"}<input data-bind="store" value="${esc(m.store ?? "")}"></label>
+    ${it.amount === 0 ? `<label>金額（メール・通知から読めなかったので入力）<input data-bind="amountText" data-rerender="1" inputmode="numeric" value="${esc(m.amountText ?? "")}"></label>` : ""}
+    ${hasLines ? checkRow("useLines", "商品のカテゴリごとに分けて登録", esc(groups.map((g) => `${S.cats.get(g.category).emoji}${S.cats.get(g.category).label} ${C.yen(g.amount)}`).join("／")), m.useLines, true) : ""}
+    ${!m.useLines || !hasLines ? `<div class="small muted">カテゴリ</div>${catChips(income ? S.cats.incomeVisible : S.cats.visible, m.category, "inboxCat")}` : ""}
+    ${income ? "" : `${checkRow("business", "会社経費（会社で精算する）", "支出・予算・貯蓄率・家族の精算から外します", m.business, true)}
+      ${m.business ? "" : `${checkRow("special", "特別費", "引っ越し・家具・結婚準備など一度きりの大きな出費。毎月の支出・予算から外します（精算には入ります）", m.special)}
+        ${mine ? checkRow("onlyMe", "🔒 自分だけに見える", "家族の画面・集計・精算には出しません。負担は「払った人だけ」", m.onlyMe, true) : ""}`}
+      ${!m.business && !m.onlyMe && !(m.useLines && groups.length > 1) && members_().length > 1 ? splitFieldsHtml(m, amount, C.SPLIT_MODES) : ""}
+      ${!m.business && !m.onlyMe && m.useLines && groups.length > 1 ? `<div class="tiny muted">負担は商品のカテゴリごとの初期設定で記録します（あとで明細ごとに変えられます）</div>` : ""}`}
+    <button class="primary" data-act="inboxSave" ${S.busy || !(amount > 0) || (!m.category && !(m.useLines && hasLines)) ? "disabled" : ""}>登録</button>
+  </div></div>`;
+}
+
+/** 明細の保存と確認待ちの状態の更新をまとめて書く（Android の resolveInbox と同じ） */
+async function resolveInbox(txns, statuses, deleteIds = [], pairs = {}) {
+  const b = writeBatch(db);
+  for (const t of txns) {
+    if (t.onlyMe && !t.isIncome) b.set(doc(privCol(), t.id), { ...txToMap(t), private: true });
+    else b.set(doc(col(t.isIncome ? "incomes" : "transactions"), t.id), txToMap(t));
+  }
+  for (const id of deleteIds) b.delete(doc(col("transactions"), id));
+  for (const [id, [status, txnId]] of Object.entries(statuses)) {
+    b.set(doc(col("inbox"), id), { status, resolvedAt: Date.now(), ...(txnId ? { txnId } : {}), ...(pairs[id] ? { pairId: pairs[id] } : {}) }, { merge: true });
+  }
+  await b.commit();
+}
+
+function inboxTxnsFor(it, o) {
+  return C.inboxTxns(it, {
+    uid: S.user.uid, name: myName(), now: Date.now(), payer: inboxPayerOf(it), categoryOf: lineCat,
+    splitFor: (c) => C.categorySplit(S.cats.get(c)), store: it.store, amount: it.amount, ...o,
+  });
+}
+
+function saveInboxReg() {
+  const m = S.modal;
+  const it = S.inbox.find((x) => x.id === m.id);
+  if (!it) { S.modal = null; render(); return; }
+  const amount = it.amount > 0 ? it.amount : num(m.amountText);
+  if (!(amount > 0)) { toast("金額を入れてください"); return; }
+  const useLines = !!m.useLines && it.lines.length > 0;
+  const category = useLines ? (m.category || C.lineGroups(it.lines, amount, C.OTHER_ID, lineCat)[0]?.category || C.OTHER_ID) : m.category;
+  if (!category) { toast("カテゴリを選んでください"); return; }
+  const txns = inboxTxnsFor(it, {
+    category, split: m.split ?? { mode: "default" }, business: !!m.business, special: !!m.special,
+    onlyMe: !!m.onlyMe && inboxPayerOf(it) === S.user.uid, store: (m.store || it.store), useLines, amount,
+  });
+  task(() => resolveInbox(txns, { [it.id]: ["registered", it.id] }), () => { S.modal = null; toast("登録しました"); budgetPushAfter(txns); });
+}
+
+function registerAllInbox() {
+  const items = inboxShown();
+  const dups = C.possibleDuplicates(items);
+  const easy = items.filter((i) => (i.kind === "purchase" || i.kind === "order") && !dups.has(i.id) && i.amount > 0)
+    .map((i) => [i, C.guessInboxCategory(i, inboxCtx())]).filter(([, c]) => c);
+  if (!easy.length) return;
+  const txns = easy.flatMap(([it, cat]) => inboxTxnsFor(it, { category: cat, split: C.categorySplit(S.cats.get(cat)), business: inboxBusiness(it), useLines: true }));
+  task(() => resolveInbox(txns, Object.fromEntries(easy.map(([it]) => [it.id, ["registered", it.id]]))), () => { toast(`${easy.length}件を登録しました`); budgetPushAfter(txns); });
+}
+
+function dismissInbox(id) {
+  task(() => setDoc(doc(col("inbox"), id), { status: "dismissed", resolvedAt: Date.now() }, { merge: true }), () => toast("除外しました"));
+}
+
+function mergeInbox(id, i) {
+  const it = S.inbox.find((x) => x.id === id);
+  const c = it && S.page?.txns ? C.receiptMatches(it, S.page.txns)[+i] : null;
+  if (!c) return;
+  task(async () => {
+    const b = writeBatch(db);
+    b.set(doc(col("inbox"), id), { status: "merged", resolvedAt: Date.now(), txnId: c.ids[0] }, { merge: true });
+    if (c.foreign) {
+      // 外貨の明細は、カードの円の額に直す（レートも合わせる）
+      const t = S.page.txns.find((x) => x.id === c.ids[0]);
+      const ref = t.onlyMe ? doc(privCol(), t.id) : doc(col("transactions"), t.id);
+      b.set(ref, { amount: it.amount, rate: t.foreignAmount > 0 ? +(it.amount / t.foreignAmount).toFixed(4) : t.rate ?? null, feePct: 0, updatedAt: Date.now() }, { merge: true });
+    }
+    await b.commit();
+  }, () => { toast(c.foreign ? "まとめて、金額をカードの円の額に直しました" : "登録済みの明細とまとめました"); loadInboxExtras(); });
+}
+
+function applyCancel(id, targetId) {
+  const all = [...(S.page?.recent ?? []), ...S.inbox];
+  const cancel = all.find((x) => x.id === id), p = all.find((x) => x.id === targetId);
+  if (!cancel) return;
+  const del = p && p.status === "registered" && p.txnId ? [p.txnId] : [];
+  const st = { [cancel.id]: ["cancelled", ""] };
+  if (p) st[p.id] = ["cancelled", p.txnId];
+  task(() => resolveInbox([], st, del, p ? { [cancel.id]: p.id, [p.id]: cancel.id } : {}), () => toast(del.length ? "取消の分の明細を削除しました" : "取消を片付けました"));
+}
+
+// ======================= iPhone の Apple Pay（ショートカット）から取り込む =======================
+
+async function loadApplePay() {
+  const p = S.page;
+  try {
+    const [a, l] = await Promise.all([getDoc(doc(db, "households", S.hid, "meta", "applepay")), getDoc(doc(db, "households", S.hid, "meta", "link"))]);
+    p.url = a.data()?.url ?? ""; p.urlInput = p.url; p.key = l.data()?.key ?? "";
+  } catch (e) { console.error(e); p.url = ""; p.key = ""; }
+  p.loaded = true;
+  render();
+}
+
+function viewApplePayPage(p) {
+  if (!p.loaded) return `${pageHead("Apple Pay から取り込む")}<div class="center"><div class="spinner"></div></div>`;
+  const ic = (S.settings.noticeUsers?.[S.user.uid] ?? "").split(",").includes("ic");
+  const copy = (label, v) => `<div class="row small"><span class="grow"><b>${label}</b><span class="tiny muted ellipsis" style="display:block">${esc(v || "（まだありません）")}</span></span>${v ? `<button class="outline small" data-act="copyText" data-v="${esc(v)}">コピー</button>` : ""}</div>`;
+  return `${pageHead("iPhone の Apple Pay から取り込む")}
+    <p class="tiny muted">iPhone の「ショートカット」の「取引」オートメーションで、Apple Pay（Suica・PASMO など）でタッチして払うたびに、金額と店名を確認待ちに送ります。Android のスマホの通知の取り込みと同じしくみです。</p>
+    <div class="card stack">
+      <b class="small">1. 受け口のURL（最初に1回だけ。まさゆきがパソコンで）</b>
+      <div class="tiny muted">家計簿連携スクリプトを「ウェブアプリ」としてデプロイし、表示されたURL（https://script.google.com/macros/s/…/exec）を貼り付けます。手順はスクリプトのコピー用ページにあります。</div>
+      <input data-pbind="urlInput" value="${esc(p.urlInput ?? "")}" placeholder="https://script.google.com/macros/s/…/exec">
+      <button class="outline small" data-act="saveApplePayUrl" ${S.busy ? "disabled" : ""}>URLを保存</button>
+    </div>
+    <div class="card stack">
+      <b class="small">2. iPhone でショートカットを作る</b>
+      ${copy("URL", p.url)}${copy("合言葉（key）", p.key)}${copy("あなたのID（who）", S.user.uid)}
+      <ol class="small" style="padding-left:1.2em;margin:0">
+        <li>「ショートカット」アプリ →「オートメーション」→「＋」→「取引」を選ぶ</li>
+        <li>カードは <b>Suica・PASMO など交通系IC</b> を選ぶ（クレジットカードはカードの利用通知で取り込むので選ばない）。「すぐに実行」にする</li>
+        <li>「新規の空のオートメーション」→ アクション「URLの内容を取得」を追加し、URL に上のURLを貼る</li>
+        <li>「方法」を <b>POST</b>、「本文を要求」を <b>JSON</b> にして、項目を5つ追加：
+          <div class="tiny">key（テキスト）＝合言葉 ／ who（テキスト）＝あなたのID ／ amount ＝「ショートカットの入力」の<b>金額</b> ／ merchant ＝ <b>加盟店</b> ／ card ＝ <b>カードまたはパス</b></div></li>
+        <li>完了。タッチして払うと、確認待ちに「Apple Pay」として届きます（表示名は iOS のバージョンで少し違うことがあります）</li>
+      </ol>
+      <button class="outline small wrapbtn" data-act="testApplePay" ${p.url && p.key ? "" : "disabled"}>テストを送る（確認待ちに ¥1 のテストが届けば成功）</button>
+    </div>
+    <div class="card stack">
+      <label class="check"><input type="checkbox" data-act="applePayIc" ${ic ? "checked" : ""}> 自分の Suica・PASMO の利用を Apple Pay から取り込んでいる</label>
+      <div class="tiny muted">オンにすると、自分のカードや銀行から Suica・PASMO へのチャージは、使った分と二重にならないよう、確認待ちに入れずに除外します（Android アプリが片付けます）。</div>
+    </div>`;
+}
+
+function saveApplePayUrl() {
+  const url = String(S.page.urlInput ?? "").trim();
+  if (url && !/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/.test(url)) { toast("https://script.google.com/macros/s/…/exec の形のURLを貼ってください"); return; }
+  task(() => setDoc(doc(db, "households", S.hid, "meta", "applepay"), { url, updatedAt: Date.now() }), () => { S.page.url = url; toast("保存しました"); });
+}
+
+async function testApplePay() {
+  const p = S.page;
+  try {
+    // スクリプトは別のドメインなので、返事は読まずに送るだけ（no-cors）
+    await fetch(p.url, { method: "POST", mode: "no-cors", body: JSON.stringify({ key: p.key, who: S.user.uid, amount: "¥1", merchant: "Apple Pay のテスト", card: "テスト" }) });
+    toast("送りました。数秒後に確認待ちに「Apple Pay のテスト」が出れば成功です（除外してください）");
+  } catch (e) { toast("送れませんでした（" + friendly(e) + "）"); }
+}
+
+function toggleApplePayIc(on) {
+  const cur = new Set((S.settings.noticeUsers?.[S.user.uid] ?? "").split(",").filter(Boolean));
+  on ? cur.add("ic") : cur.delete("ic");
+  const v = ["paypay", "ic"].filter((x) => cur.has(x)).join(",");
+  task(() => setDoc(doc(db, "households", S.hid, "meta", "settings"), { noticeUsers: { [S.user.uid]: v } }, { merge: true }));
+}
+
+// ======================= 予算の通知（ふたりの予算を超えたら、相手のスマホに知らせる） =======================
+
+function budgetPushAfter(txns) {
+  const others = members_().filter((u) => u !== S.user.uid);
+  if (!others.length) return;
+  const cur = C.ym(today());
+  if (C.ym(S.month) !== cur) return;
+  const b = C.resolveBudget(cur, S.budgets);
+  if (!b) return;
+  const spend = [...S.monthTx].filter((t) => C.everyday(t) && !t.isIncome);
+  const add = txns.filter((t) => !t.isIncome && !t.business && !t.special && !t.onlyMe && C.ym(new Date(t.date)) === cur && !S.monthTx.some((x) => x.id === t.id));
+  if (!add.length) return;
+  const msgs = [];
+  const check = (label, before, plus, limit) => {
+    const lv = C.budgetCrossing(before, before + plus, limit);
+    if (lv === 100) msgs.push(`${label}が今月の予算を${C.yen(before + plus - limit)}超えました`);
+    else if (lv === 80) msgs.push(`${label}が今月の予算の${Math.floor(((before + plus) * 100) / limit)}%になりました`);
+  };
+  for (const [cat, limit] of Object.entries(b.categories ?? {})) {
+    const plus = add.filter((t) => t.category === cat).reduce((a, t) => a + t.amount, 0);
+    if (plus) check(S.cats.get(cat).label, spend.filter((t) => t.category === cat).reduce((a, t) => a + t.amount, 0), plus, limit);
+  }
+  if (b.total > 0) check("今月の支出", spend.reduce((a, t) => a + t.amount, 0), add.reduce((a, t) => a + t.amount, 0), b.total);
+  if (!msgs.length) return;
+  addDoc(col("pushQueue"), { to: others, title: "ふたりの予算", body: `${msgs.join("。")}（${myName()}の記録）`, page: "budget", createdAt: Date.now() }).catch(() => {});
+}
+
+// ======================= 会社経費の精算書 =======================
+
+async function loadBusiness() {
+  const p = S.page;
+  p.rep = null; render();
+  try {
+    const m = new Date(+p.month.slice(0, 4), +p.month.slice(5, 7) - 1, 1), next = addMonthsD(m, 1);
+    const [tx, inc] = await Promise.all([getDocs(rangeQuery("transactions", m, next)), getDocs(rangeQuery("incomes", m, next))]);
+    p.rep = C.expenseReport(tx.docs.map((d) => txFromDoc(d, false)), inc.docs.map((d) => txFromDoc(d, true)), p.month);
+  } catch (e) { console.error(e); p.rep = { error: friendly(e) }; }
+  render();
+}
+
+function viewBusinessPage(p) {
+  const head = `${pageHead("会社経費の精算書")}<div class="nav"><button data-act="bizMonth" data-v="-1">‹</button><h2>${ymLabel(p.month)}</h2><button data-act="bizMonth" data-v="1">›</button></div>`;
+  const r = p.rep;
+  if (!r) return head + `<div class="center"><div class="spinner"></div></div>`;
+  if (r.error) return head + `<p class="bad">${esc(r.error)}</p>`;
+  return `${head}
+    <div class="card stack">
+      <div class="row"><span>会社経費（${r.rows.length}件）</span><b class="num big">${C.yen(r.total)}</b></div>
+      ${r.unpaid ? `<div class="row small"><span>まだ精算していない分</span><b class="num bad">${C.yen(r.unpaid)}</b></div>` : r.rows.length ? `<div class="small good">全部精算済みです ✓</div>` : ""}
+      ${r.tripDays ? `<div class="row small"><span>出張手当（${r.tripDays}日）</span><span class="num">${C.yen(r.tripTotal)}</span></div>` : ""}
+      ${r.byCat.map(([c, v]) => `<div class="row tiny"><span>${S.cats.get(c).emoji} ${esc(S.cats.get(c).label)}</span><span class="num">${C.yen(v)}</span></div>`).join("")}
+      <div class="row" style="justify-content:flex-start;gap:8px;flex-wrap:wrap">
+        <button class="primary small" data-act="bizPrint" ${r.rows.length || r.tripDays ? "" : "disabled"}>精算書を印刷・PDF</button>
+        <button class="outline small" data-act="bizCsv" ${r.rows.length || r.tripDays ? "" : "disabled"}>Excel（CSV）</button>
+        ${r.unpaid ? `<button class="outline small" data-act="bizPaid">まとめて精算済みにする</button>` : ""}
+      </div>
+      <div class="tiny muted">明細の入力画面や確認待ちで「会社経費」にしたものです。印刷の画面で「PDFに保存」を選ぶとPDFになります。</div>
+    </div>
+    ${r.rows.length ? `<div class="ledger">${r.rows.map(txRow).join("")}</div>` : `<p class="muted small">この月の会社経費はありません。</p>`}`;
+}
+
+function expenseHtml(r) {
+  const e = esc;
+  const rows = r.rows.map((t) => `<tr><td>${C.slashDate(new Date(t.date))}</td><td>${e(t.store)}</td><td>${e(S.cats.get(t.category).label)}</td><td>${e(t.payment ?? "")}</td><td>${e(t.memo ?? "")}</td><td class="n">${C.yen(t.amount)}</td><td>${t.reimbursed ? "済" : "未"}</td></tr>`).join("");
+  return `<h1>会社経費の精算書</h1><p>${ymLabel(r.month)}分・${r.rows.length}件・立替者：${e(myName())}</p>
+    <table><thead><tr><th>日付</th><th>店名・内容</th><th>カテゴリ</th><th>支払方法</th><th>メモ</th><th class="n">金額</th><th>精算</th></tr></thead><tbody>${rows}</tbody>
+    <tfoot><tr><td colspan="5">合計</td><td class="n">${C.yen(r.total)}</td><td></td></tr></tfoot></table>
+    ${r.byCat.length ? `<h2>カテゴリ別</h2><table>${r.byCat.map(([c, v]) => `<tr><td>${e(S.cats.get(c).label)}</td><td class="n">${C.yen(v)}</td></tr>`).join("")}</table>` : ""}
+    ${r.tripDays ? `<h2>出張手当（${r.tripDays}日）</h2><table>${r.trip.map((t) => `<tr><td>${C.slashDate(new Date(t.date))}</td><td>${e(t.store || "出張手当")}</td><td class="n">${C.yen(t.amount)}</td></tr>`).join("")}
+      <tfoot><tr><td colspan="2">合計</td><td class="n">${C.yen(r.tripTotal)}</td></tr></tfoot></table>` : ""}`;
+}
+
+/** 印刷用の紙面（#app の外に置き、印刷のときだけ表示する） */
+function printHtml(html) {
+  let el = document.getElementById("printArea");
+  if (!el) { el = document.createElement("div"); el.id = "printArea"; document.body.append(el); }
+  el.innerHTML = html;
+  window.print();
+}
+
+function markBusinessPaid() {
+  const r = S.page?.rep;
+  const ids = (r?.rows ?? []).filter((t) => !t.reimbursed).map((t) => t.id);
+  if (!ids.length || !confirm(`${ids.length}件を精算済みにしますか？`)) return;
+  task(async () => {
+    const b = writeBatch(db);
+    ids.forEach((id) => b.set(doc(col("transactions"), id), { reimbursed: true, updatedAt: Date.now() }, { merge: true }));
+    await b.commit();
+  }, () => { toast(`${ids.length}件を精算済みにしました`); loadBusiness(); });
+}
+
+// ======================= 年払い・大きな支払いの予定 =======================
+
+async function loadAnnualCandidates() {
+  const p = S.page;
+  try {
+    const start = C.addDays(today(), -800), end = C.addDays(today(), 1);
+    const q = await getDocs(rangeQuery("transactions", start, end));
+    p.cands = C.annualCandidates(q.docs.map((d) => txFromDoc(d, false)), S.annuals, today());
+  } catch (e) { console.error(e); p.cands = []; }
+  render();
+}
+
+function viewAnnualsPage(p) {
+  const plan = C.annualPlan(S.annuals, today());
+  const dl = (d) => `${d.getMonth() + 1}/${d.getDate()}`;
+  const cands = (p.cands ?? []).filter((c) => !S.annuals.some((a) => C.key(a.name) === C.key(c.name)));
+  return `${pageHead("年払い・大きな支払いの予定")}
+    <p class="tiny muted">自動車税・車検・保険・年会費・サブスクの更新など、年に1回の支払いを入れておくと、12か月の予定と、毎月いくら積み立てておけば足りるかを出します。支払いの7日前と当日に通知します（通知をオンにした端末）。</p>
+    <div class="card stack">
+      <div class="row"><span>年間の合計（${S.annuals.filter((a) => a.active !== false).length}件）</span><b class="num">${C.yen(plan.yearly)}</b></div>
+      <div class="row"><span class="grow">毎月の積立の目安<span class="tiny muted" style="display:block">年間の合計 ÷ 12（2年ごとのものは1年あたりで）</span></span><b class="num big">${C.yen(plan.level)}</b></div>
+      <div class="row small"><span class="grow">今月から始めるなら<span class="tiny muted" style="display:block">それぞれの次の支払いに間に合わせる額</span></span><b class="num">${C.yen(plan.need)}</b></div>
+    </div>
+    <button class="outline" data-act="annualEdit" data-v="">＋ 予定を追加</button>
+    ${plan.byMonth.length ? plan.byMonth.map((g) => `<div class="row"><b>${ymLabel(g.month)}</b><b class="num">${C.yen(g.total)}</b></div>
+      <div class="card">${g.items.map((o) => `<button class="row small" data-act="annualEdit" data-v="${o.item.id}" style="width:100%;text-align:left;padding:6px 0">
+        <span class="grow">${S.cats.get(o.item.category).emoji} ${esc(o.item.name)}<span class="tiny muted">　${dl(o.date)}${(+o.item.every || 1) > 1 ? `・${o.item.every}年ごと` : ""}${o.item.memo ? "・" + esc(o.item.memo) : ""}</span></span><span class="num">${C.yen(o.item.amount)}</span></button>`).join("")}</div>`).join("")
+      : `<p class="muted small">まだ予定がありません。</p>`}
+    ${S.annuals.filter((a) => a.active === false).length ? `<p class="tiny muted">止めている予定：${esc(S.annuals.filter((a) => a.active === false).map((a) => a.name).join("、"))}</p>` : ""}
+    <h3>過去の明細からの候補</h3>
+    ${p.cands == null ? `<div class="center"><div class="spinner"></div></div>` : cands.length ? `<div class="card">${cands.map((c, i) => `<div class="row small"><span class="grow">${esc(c.name)}<span class="tiny muted">　毎年${c.month}月${c.day}日ごろ・${esc(c.why)}</span></span><span class="num">${C.yen(c.amount)}</span><button class="text small" data-act="annualFromCand" data-v="${i}">追加</button></div>`).join("")}</div>` : `<p class="muted small">候補は見つかりませんでした。</p>`}`;
+}
+
+function openAnnualModal(id, preset = null) {
+  const a = S.annuals.find((x) => x.id === id);
+  const base = a ?? preset ?? { name: "", amount: "", month: today().getMonth() + 1, day: 1, category: C.OTHER_ID, memo: "", active: true, every: 1 };
+  S.modal = { type: "annual", ...base, id: a?.id ?? "", amount: base.amount ? String(base.amount) : "" };
+  render();
+}
+
+function viewAnnualModal(m) {
+  return `<div class="modal"><div class="sheet stack">
+    <div class="row"><h2>${m.id ? "予定を直す" : "予定を追加"}</h2><button class="text" data-act="close">✕</button></div>
+    <label>名前<input data-bind="name" value="${esc(m.name ?? "")}" placeholder="例：自動車税"></label>
+    <label>金額（円）<input data-bind="amount" inputmode="numeric" value="${esc(m.amount ?? "")}"></label>
+    <div class="grid2"><label>月<select data-bind="month">${Array.from({ length: 12 }, (_, i) => `<option value="${i + 1}" ${+m.month === i + 1 ? "selected" : ""}>${i + 1}月</option>`).join("")}</select></label>
+      <label>日<input data-bind="day" inputmode="numeric" value="${esc(m.day ?? 1)}"></label></div>
+    <div class="grid2"><label>何年ごと<select data-bind="every" data-rerender="1">${[1, 2, 3, 4, 5].map((n) => `<option value="${n}" ${(+m.every || 1) === n ? "selected" : ""}>${n === 1 ? "毎年" : `${n}年ごと`}</option>`).join("")}</select></label>
+      ${(+m.every || 1) > 1 ? `<label>次に払う年<input data-bind="startYear" inputmode="numeric" value="${esc(m.startYear ?? today().getFullYear())}" placeholder="例：2028"></label>` : "<span></span>"}</div>
+    ${catChips(S.cats.visible, m.category, "annualCat")}
+    <label>メモ（任意）<input data-bind="memo" value="${esc(m.memo ?? "")}"></label>
+    ${m.id ? `<label class="check"><input type="checkbox" data-bind="active" ${m.active !== false ? "checked" : ""}> この予定を使う（外すと予定と積立から除きます）</label>` : ""}
+    <button class="primary" data-act="saveAnnual" ${S.busy ? "disabled" : ""}>保存</button>
+    ${m.id ? `<button class="text bad" data-act="delAnnual">削除</button>` : ""}
+  </div></div>`;
+}
+
+function saveAnnual() {
+  const m = S.modal;
+  const amount = num(m.amount), day = Math.min(31, Math.max(1, num(m.day) || 1));
+  if (!String(m.name ?? "").trim() || !(amount > 0)) { toast("名前と金額を入れてください"); return; }
+  const every = Math.max(1, +m.every || 1);
+  const data = { name: m.name.trim(), amount, month: +m.month, day, category: m.category || C.OTHER_ID, memo: String(m.memo ?? "").trim(), active: m.active !== false, createdAt: m.createdAt ?? Date.now(),
+    every, startYear: every > 1 ? num(m.startYear) || today().getFullYear() : null };
+  task(() => (m.id ? setDoc(doc(col("annuals"), m.id), data) : addDoc(col("annuals"), data)), () => { S.modal = null; toast("保存しました"); });
+}
+
+/** 2週間以内の年払い（記録タブのお知らせ） */
+function annualSlip() {
+  const soon = C.annualPlan(S.annuals, today(), 2).occurrences.filter((o) => (o.date - today()) / 86_400_000 <= 14);
+  if (!soon.length) return "";
+  const o = soon[0];
+  return slip(`もうすぐの年払い：${esc(o.item.name)} ${C.yen(o.item.amount)}（${o.date.getMonth() + 1}/${o.date.getDate()}）`, soon.length > 1 ? `ほか${soon.length - 1}件・合計 ${C.yen(soon.reduce((a, x) => a + x.item.amount, 0))}` : "年払いの予定", "openPage", "annuals");
+}
+
+// ======================= 住宅ローン（ライフプラン） =======================
+
+const HOUSE_DEFAULT = { enabled: false, buyMonth: "", loan: 40_000_000, years: 35, fixedRate: 3.85, variableRate: 1.25, use: "variable", down: 0, costs: 2_800_000, rent: 0, upkeep: 20_000 };
+const houseOf = (h) => {
+  const x = { ...HOUSE_DEFAULT, ...(h ?? {}) };
+  return { ...x, loan: num(x.loan) || 0, years: num(x.years) || 35, fixedRate: Number(x.fixedRate) || 0, variableRate: Number(x.variableRate) || 0, down: num(x.down) || 0, costs: num(x.costs) || 0, rent: num(x.rent) || 0, upkeep: num(x.upkeep) || 0 };
+};
+const houseSchedule = (h) => (h.use === "fixed" ? C.loanSchedule(h.loan, h.years, [{ fromYear: 0, rate: h.fixedRate }]) : C.loanSchedule(h.loan, h.years, C.variableScenarios(h.variableRate)[0].rates));
+
+function houseHtml(p) {
+  const h = houseOf(p.house);
+  const cmp = h.loan > 0 ? C.mortgageCompare(h) : null;
+  const f = (k, label, hint = "") => `<label>${label}<input data-pbind="house.${k}" data-rerender="1" inputmode="decimal" value="${esc(p.house?.[k] ?? "")}">${hint ? `<span class="tiny muted">${hint}</span>` : ""}</label>`;
+  const man = (n) => `${Math.round(n / 10000).toLocaleString("ja-JP")}万円`;
+  const row = (label, s) => `<div class="stack" style="gap:2px;padding:6px 0;border-bottom:1px dashed var(--line)">
+    <div class="row small"><b class="grow">${esc(label)}</b><b class="num">毎月 ${C.yen(s.first)}</b></div>
+    <div class="tiny muted">${s.max > s.first ? `いちばん高い月 ${C.yen(s.max)}・` : ""}総返済 ${man(s.total)}・利息 ${man(s.interest)}</div></div>`;
+  return `<h3>🏠 家の購入</h3>
+    <div class="card stack">
+      <label class="check"><input type="checkbox" data-pbind="house.enabled" data-rerender="1" ${p.house?.enabled ? "checked" : ""}> 家の購入を見通しに入れる</label>
+      <div class="grid2"><label>購入する月<input type="month" data-pbind="house.buyMonth" data-rerender="1" value="${esc(p.house?.buyMonth ?? "")}"></label>${f("loan", "借入額（円）")}</div>
+      <div class="grid2">${f("years", "返済年数")}${f("down", "頭金（円）")}</div>
+      <div class="grid2">${f("fixedRate", "固定（フラット35）金利 %", "2026年12月の最低 3.85%")}${f("variableRate", "変動金利 %", "メガバンクの新規 1.2〜1.3%")}</div>
+      <div class="grid2">${f("costs", "諸費用（円）", "物件価格の6〜9%くらい")}${f("rent", "今の家賃（円/月）", "買ったあとはかからない")}</div>
+      ${f("upkeep", "買ったあとの毎月の費用（円）", "固定資産税・修繕・保険をならした額")}
+      <div class="chips"><span class="small muted">見通しに使う：</span><button data-act="houseUse" data-v="variable" class="${h.use !== "fixed" ? "on" : ""}">変動（このまま）</button><button data-act="houseUse" data-v="fixed" class="${h.use === "fixed" ? "on" : ""}">固定</button></div>
+      <button class="outline small" data-act="saveHouse" ${S.busy ? "disabled" : ""}>家の計画を保存（ふたりで共有）</button>
+    </div>
+    ${cmp ? `<div class="card stack"><b class="small">返済の比べ（元利均等・${h.years}年・${C.yenShort(h.loan)}）</b>
+      ${row(`固定 ${h.fixedRate}%`, cmp.fixed)}${cmp.variable.map((v) => row(`変動 ${h.variableRate}%：${v.label}`, v)).join("")}
+      <div class="tiny muted">変動は金利が上がった年に残りの期間で返済額を計算し直す目安です（5年ルール・125%ルールは考えていません）。</div></div>` : ""}`;
+}
+
+function saveHouse() {
+  const h = houseOf(S.page.house);
+  task(() => setDoc(doc(db, "households", S.hid, "meta", "lifeplan"), { house: { ...h, enabled: !!S.page.house?.enabled }, updatedAt: Date.now() }, { merge: true }), () => toast("家の計画を保存しました"));
+}
+
+// ======================= 商品の検索と値段の比較 =======================
+
+async function loadReceipts() {
+  const p = S.page;
+  try {
+    const q = await getDocs(rangeQuery("receipts", C.addDays(today(), -730), C.addDays(today(), 1)));
+    p.receipts = q.docs.map((d) => ({ id: d.id, ...d.data() }));
+  } catch (e) { console.error(e); p.receipts = []; }
+  render();
+}
+
+function viewItemsPage(p) {
+  const rows = p.receipts && p.q ? C.itemSearch(p.receipts, p.q) : [];
+  const s = rows.length ? C.priceSummary(rows) : null;
+  const md = (ms) => { const d = new Date(ms); return `${d.getMonth() + 1}/${d.getDate()}`; };
+  return `${pageHead("商品の検索と値段の比較")}
+    <p class="tiny muted">レシートで読み取った品目から探します（この2年分${p.receipts ? `・レシート ${p.receipts.length}枚` : ""}）。「牛乳」「卵」「トイレットペーパー」のように入れてください。</p>
+    <div class="row"><input id="itemQ" value="${esc(p.q ?? "")}" placeholder="商品名" class="grow" enterkeyhint="search"><button class="primary small" data-act="itemSearch">検索</button></div>
+    ${!p.receipts ? `<div class="center"><div class="spinner"></div></div>` : p.q && !rows.length ? `<p class="muted small">「${esc(p.q)}」は見つかりませんでした。</p>` : ""}
+    ${s ? `<div class="card stack"><b class="small">店ごと（安い順・${rows.length}件）</b>
+      ${s.stores.map((x, i) => `<div class="row small"><span class="grow">${i === 0 ? "🏆 " : ""}${esc(x.store)}<span class="tiny muted">　${x.count}回・平均 ${C.yen(x.avg)}・最後 ${md(x.latest.date)} ${C.yen(x.latest.price)}</span></span><b class="num">${C.yen(x.min)}</b></div>`).join("")}</div>
+      ${s.changes.length ? `<div class="card stack"><b class="small">前に買ったときから</b>${s.changes.slice(0, 8).map((c) => `<div class="row small"><span class="grow">${esc(c.name)}<span class="tiny muted">　${md(c.prev.date)} ${C.yen(c.prev.price)} → ${md(c.latest.date)} ${C.yen(c.latest.price)}</span></span><b class="num ${c.diff > 0 ? "bad" : "good"}">${C.signedYen(c.diff)}</b></div>`).join("")}</div>` : ""}
+      <div class="card">${rows.slice(0, 50).map((r) => `<div class="row small"><span class="grow">${esc(r.name)}<span class="tiny muted">　${md(r.date)}・${esc(r.store)}</span></span><span class="num">${C.yen(r.price)}</span></div>`).join("")}</div>` : ""}`;
+}
+
+// ======================= 外貨 =======================
+
+async function fetchRate() {
+  const m = S.modal;
+  if (!m || !m.currency) return;
+  const cur = m.currency, date = String(m.date || C.ymd(today())).replace(/\//g, "-");
+  if (!C.CURRENCIES.find((c) => c[0] === cur)?.[2]) { m.rateNote = "この通貨はレートを自動で取れないので、手で入れてください"; render(); return; }
+  m.rateNote = "レートを取得しています…"; render();
+  try {
+    const res = await fetch(C.rateUrl(cur, date));
+    const j = await res.json();
+    const r = C.rateFromJson(j);
+    if (S.modal !== m) return;
+    if (r) { m.rate = String(r); m.rateNote = `${j.date} の参照レート（欧州中央銀行）`; recalcForeign(m); }
+    else m.rateNote = "レートを取得できませんでした。手で入れてください";
+  } catch { if (S.modal === m) m.rateNote = "レートを取得できませんでした（通信）。手で入れてください"; }
+  render();
+}
+
+function recalcForeign(m) {
+  if (m.feePct != null) store.set("kakeibo.fxFee", String(m.feePct));
+  const f = Number(String(m.foreignAmount ?? "").replace(/,/g, "")), r = Number(m.rate);
+  if (f > 0 && r > 0) m.amount = String(C.toYen(f, r, Number(m.feePct) || 0));
+  if (!m.eventId) { const ev = C.eventForDate(S.events, String(m.date || "").replace(/\//g, "-")); if (ev) m.eventId = ev.id; }
+}
+
+function currencyHtml(m) {
+  if (m.income) return "";
+  if (!m.currency) return `<button type="button" class="text small" data-act="fxOn">🌍 外貨で払った</button>`;
+  return `<div class="card stack" style="gap:6px">
+    <div class="row"><b class="small">🌍 外貨</b><button type="button" class="text small" data-act="fxOff">円に戻す</button></div>
+    <div class="grid2"><label>通貨<select data-act="fxCur">${C.CURRENCIES.map(([c, l]) => `<option value="${c}" ${m.currency === c ? "selected" : ""}>${c} ${l}</option>`).join("")}</select></label>
+      <label>外貨の金額<input data-bind="foreignAmount" data-fx="1" inputmode="decimal" value="${esc(m.foreignAmount ?? "")}"></label></div>
+    <div class="grid2"><label>レート（1${m.currency}＝円）<input data-bind="rate" data-fx="1" inputmode="decimal" value="${esc(m.rate ?? "")}"></label>
+      <label>カードの手数料 %<input data-bind="feePct" data-fx="1" inputmode="decimal" value="${esc(m.feePct ?? "")}" placeholder="例：1.63"></label></div>
+    <div class="tiny muted">${esc(m.rateNote ?? "")}${m.rateNote ? "。" : ""}円の金額はカード明細が届くと、確認待ちで「まとめる」ときにカードの額に直せます。</div>
+  </div>`;
+}
+
+// ======================= 書き出し（CSV） =======================
+
+function viewExportPage(p) {
+  const y = today().getFullYear();
+  return `${pageHead("書き出し・バックアップ")}
+    <p class="tiny muted">明細と収入をCSV（Excelでそのまま開けます）でダウンロードします。自分だけに見える明細も入ります（ファイルの扱いに気をつけてください）。</p>
+    <div class="card stack">
+      <div class="chips wrap">${[["year", `${y}年`], ["last", `${y - 1}年`], ["all", "すべて"], ["custom", "期間を指定"]].map(([k, l]) => `<button data-act="expRange" data-v="${k}" class="${p.range === k ? "on" : ""}">${l}</button>`).join("")}</div>
+      ${p.range === "custom" ? `<div class="grid2"><label>開始<input type="date" data-pbind="from" value="${esc(p.from ?? "")}"></label><label>終了<input type="date" data-pbind="to" value="${esc(p.to ?? "")}"></label></div>` : ""}
+      <button class="primary" data-act="doExport" ${S.busy ? "disabled" : ""}>CSVをダウンロード</button>
+    </div>
+    <div class="card stack"><b class="small">自動バックアップ</b>
+      <div class="tiny muted">家計簿連携スクリプトにサービスアカウントを設定すると、毎週日曜の朝に、家族の明細・収入を Google スプレッドシート「家計簿バックアップ」に書き出します（自分だけの明細は入りません）。設定はスクリプトのコピー用ページにあります。</div></div>`;
+}
+
+async function doExport() {
+  const p = S.page;
+  const y = today().getFullYear();
+  const [start, end] = p.range === "year" ? [new Date(y, 0, 1), new Date(y + 1, 0, 1)] : p.range === "last" ? [new Date(y - 1, 0, 1), new Date(y, 0, 1)]
+    : p.range === "all" ? [new Date(2000, 0, 1), C.addDays(today(), 400)]
+    : [C.parseDateInput(String(p.from ?? "").replace(/-/g, "/")), C.parseDateInput(String(p.to ?? "").replace(/-/g, "/"))];
+  if (!start || !end) { toast("期間を入れてください"); return; }
+  const endEx = p.range === "custom" ? C.addDays(end, 1) : end;
+  task(async () => {
+    const [tx, inc, pr] = await Promise.all([getDocs(rangeQuery("transactions", start, endEx)), getDocs(rangeQuery("incomes", start, endEx)), getDocs(rangeQuery(privCol(), start, endEx)).catch(() => ({ docs: [] }))]);
+    const rows = [...tx.docs.map((d) => txFromDoc(d, false)), ...inc.docs.map((d) => txFromDoc(d, true)), ...pr.docs.map(privFromDoc)];
+    const evName = (id) => S.events.find((e) => e.id === id)?.name ?? "";
+    downloadCsv(`kakeibo_${C.ymd(start)}_${C.ymd(C.addDays(endEx, -1))}.csv`, C.txCsv(rows, S.cats, nameOf, evName));
+  }, () => toast("書き出しました"));
+}
+
+// ======================= 通知（ホーム画面アプリ・プッシュ） =======================
+
+const pushState = () => {
+  if (!("Notification" in window) || !("serviceWorker" in navigator)) return "unsupported";
+  return Notification.permission;
+};
+const isIos = () => /iPhone|iPad|iPod/.test(navigator.userAgent);
+const isStandalone = () => window.matchMedia?.("(display-mode: standalone)").matches || navigator.standalone === true;
+
+async function sha256Hex(s) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 40);
+}
+
+async function pushToken() {
+  const { getMessaging, getToken, isSupported } = await import("https://www.gstatic.com/firebasejs/12.19.0/firebase-messaging.js");
+  if (!(await isSupported())) throw new Error("このブラウザはプッシュ通知に対応していません");
+  const reg = await navigator.serviceWorker.register("sw.js", { scope: "./" });
+  await navigator.serviceWorker.ready;
+  return getToken(getMessaging(app), { serviceWorkerRegistration: reg, ...(firebaseConfig.vapidKey ? { vapidKey: firebaseConfig.vapidKey } : {}) });
+}
+
+async function savePushToken(token) {
+  if (!token || !S.hid) return;
+  await setDoc(doc(col("pushTokens"), await sha256Hex(token)), { uid: S.user.uid, token, platform: "web", ua: navigator.userAgent.slice(0, 120), updatedAt: Date.now() });
+}
+
+async function enablePush() {
+  if (pushState() === "unsupported") { toast("このブラウザは通知に対応していません"); return; }
+  if (isIos() && !isStandalone()) { toast("iPhone は、先にホーム画面に追加して、そこから開いてください"); return; }
+  const perm = await Notification.requestPermission();
+  if (perm !== "granted") { toast("通知が許可されませんでした（設定で変えられます）"); render(); return; }
+  S.busy = true; render();
+  try {
+    await savePushToken(await pushToken());
+    store.set("kakeibo.push", "1");
+    toast("このブラウザの通知をオンにしました");
+  } catch (e) { console.error(e); toast("通知をオンにできませんでした（" + friendly(e) + "）"); }
+  finally { S.busy = false; render(); }
+}
+
+async function disablePush() {
+  store.set("kakeibo.push", "0");
+  try {
+    const { getMessaging, deleteToken } = await import("https://www.gstatic.com/firebasejs/12.19.0/firebase-messaging.js");
+    const t = await pushToken().catch(() => null);
+    if (t) { await deleteDoc(doc(col("pushTokens"), await sha256Hex(t))).catch(() => {}); await deleteToken(getMessaging(app)).catch(() => {}); }
+  } catch { /* 消せなくても、オフの表示にはする */ }
+  toast("このブラウザの通知をオフにしました"); render();
+}
+
+/** 開くたびにトークンを確かめる（変わっていたら保存し直す） */
+async function refreshPush() {
+  if (pushState() !== "granted" || store.get("kakeibo.push", "0") !== "1") return;
+  try { await savePushToken(await pushToken()); } catch (e) { console.warn("通知のトークンを更新できませんでした", e); }
+}
+
+function pushCard() {
+  const st = pushState();
+  const on = st === "granted" && store.get("kakeibo.push", "0") === "1";
+  return `<div class="card stack">
+    <b>🔔 通知（この端末）</b>
+    <div class="small">${st === "unsupported" ? "このブラウザは通知に対応していません。" : on ? "オン：確認待ちが届いたとき・ふたりの予算を超えたとき・年払いの前に通知します。" : st === "denied" ? "通知がブロックされています。ブラウザ（iPhone は 設定 → 通知）で許可してください。" : "オフ"}</div>
+    ${isIos() && !isStandalone() ? `<div class="tiny muted">iPhone で通知を受け取るには、Safari の共有ボタン →「ホーム画面に追加」で家計簿をホーム画面に置き、そこから開いてからオンにしてください（iOS 16.4 以降）。</div>` : ""}
+    ${st !== "unsupported" ? (on ? `<button class="outline small" data-act="pushOff">通知をオフにする</button>` : `<button class="primary small" data-act="pushOn" ${S.busy ? "disabled" : ""}>通知をオンにする</button>`) : ""}
+    <div class="tiny muted">送るのは家計簿連携スクリプトです（サービスアカウントの設定が必要。手順はスクリプトのコピー用ページ）。</div>
+    <div class="tiny muted">ホーム画面から「ひとことで入力」をすぐ開くには、<b>${esc(location.origin + location.pathname)}#quick</b> を Safari で開いて「ホーム画面に追加」します（Android の Chrome は、アイコンを長押しすると出ます）。</div>
+  </div>`;
+}
+
+// ======================= URL の # で開く画面（通知やホーム画面のショートカットから） =======================
+
+function handleHash() {
+  if (!S.hid || !S.user) return;
+  const h = location.hash.replace("#", "");
+  if (!h) return;
+  history.replaceState(null, "", location.pathname + location.search);
+  if (h === "quick") { S.modal = { type: "quick", text: "" }; render(); }
+  else if (h === "add") {
+    S.tab = "record"; S.page = null;
+    S.modal = { type: "entry", income: false, category: "FOOD", date: C.ymd(today()), payment: store.get("lastPayment", ""), paidBy: S.user.uid, split: C.categorySplit(S.cats.get("FOOD")) };
+    render();
+  }
+  else if (h === "budget") { S.tab = "more"; S.page = null; render(); }
+  else if (["inbox", "annuals", "business", "items", "applepay", "export"].includes(h)) openPage(h);
+}
+window.addEventListener("hashchange", handleHash);

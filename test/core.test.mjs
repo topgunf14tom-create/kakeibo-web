@@ -260,3 +260,187 @@ test("予算の提案・おかしな出費・ライフプラン・レポート�
   const w = C.warrantyList([{ ...t("w1", 1, "X", 0), warrantyUntil: "2026-12-01" }, { ...t("w2", 1, "X", 0), warrantyUntil: "2026-01-01" }], new Date(2026, 10, 19));
   assert.deepEqual(w.map((x) => [x.t.id, x.days]), [["w2", -322], ["w1", 12]]);
 });
+
+// ======================= 確認待ち・新機能 =======================
+
+const D = (y, m, d, h = 12) => new Date(y, m - 1, d, h).getTime();
+const item = (o) => C.inboxFromDoc(o.id ?? "i1", { source: "smbc", kind: "purchase", status: "pending", date: D(2026, 12, 8), store: "ローソン", amount: 580, ...o });
+
+test("確認待ち：待ち・重複・取消の組", () => {
+  const now = D(2026, 12, 8, 13);
+  assert.equal(C.inboxWaiting(item({ kind: "bank" }), now), true);
+  assert.equal(C.inboxWaiting(item({ kind: "bank", parsedAt: -1 }), now), false);
+  assert.equal(C.inboxWaiting(item({ kind: "order", source: "amazon" }), now), true);
+  assert.equal(C.inboxWaiting(item({ kind: "order", source: "amazon", date: D(2026, 12, 1) }), now), false);
+  const a = item({ id: "a" }), b = item({ id: "b", date: D(2026, 12, 8) + 120_000 }), c = item({ id: "c", store: "ﾛｰｿﾝ", date: D(2026, 12, 8) + 60 * 60_000 });
+  assert.deepEqual([...C.possibleDuplicates([a, b, c])], ["b"]);
+  const cancel = item({ id: "x", kind: "cancel", date: D(2026, 12, 9) });
+  assert.deepEqual(C.pairCancels([a, cancel]).map(([p, q]) => [p.id, q.id]), [["a", "x"]]);
+});
+
+test("確認待ち：商品の按分とメモ", () => {
+  const g = C.lineGroups([{ name: "牛乳", price: 200, category: "FOOD" }, { name: "洗剤", price: 300, category: "DAILY" }, { name: "パン", price: 100, category: "FOOD" }], 550, "OTHER");
+  // 同じ額なら最初に出てきたカテゴリから（Android と同じ並び）
+  assert.deepEqual(g.map((x) => [x.category, x.amount]), [["FOOD", 275], ["DAILY", 275]]);
+  assert.equal(g.reduce((a, x) => a + x.amount, 0), 550);
+  assert.equal(C.lineGroups([{ name: "a", price: 1, category: "FOOD" }], -100, "OTHER")[0].amount, -100);
+  assert.equal(C.shortNames(["【公式】とても長い商品名のテストですよ本当に長い", "B"]), "とても長い商品名のテストですよ本当に長い / B");
+});
+
+test("確認待ち：カテゴリの推定・会社経費・払った人", () => {
+  const cats = new C.Categories([]);
+  assert.equal(C.guessInboxCategory(item({ store: "ｾﾌﾞﾝｲﾚﾌﾞﾝ 稲城長沼" }), { cats }), "FOOD");
+  assert.equal(C.guessInboxCategory(item({ store: "UNIDY WAKABADAITEN" }), { cats, storeRules: { UNIDY: "DAILY" } }), "DAILY");
+  assert.equal(C.guessInboxCategory(item({ store: "Visa加盟店" }), { cats }), null);
+  assert.equal(C.guessInboxCategory(item({ kind: "income" }), { cats }), "POINT_CASHBACK");
+  assert.equal(C.guessInboxCategory(item({ category: "HOBBY" }), { cats }), "HOBBY");
+  assert.equal(C.looksBusiness("ＪＲ東日本 新幹線", D(2026, 12, 1), new Set()), true);
+  assert.equal(C.looksBusiness("スーパーホテル 甲府", D(2026, 12, 3), new Set(["2026-12-03"])), true);
+  assert.equal(C.looksBusiness("スーパーホテル 甲府", D(2026, 12, 3), new Set()), false);
+  assert.equal(C.looksBusiness("バナナ専門店", D(2026, 12, 3), new Set(["2026-12-03"])), false);
+  const members = ["m", "z"];
+  assert.equal(C.inboxPayer(item({ source: "jcb" }), { jcb: "z" }, members, "m"), "z");
+  assert.equal(C.inboxPayer(item({ source: "applepay", by: "z" }), {}, members, "m"), "z");
+  assert.equal(C.inboxPayer(item({ source: "smbc" }), {}, members, "m"), "m");
+});
+
+test("確認待ち：明細を作る", () => {
+  const it = item({ id: "jcb-1", source: "jcb", items: [{ name: "牛乳", price: 200, category: "FOOD" }, { name: "洗剤", price: 300, category: "DAILY" }], amount: 500 });
+  const base = { category: "FOOD", split: { mode: "even" }, business: false, store: " ローソン ", useLines: true, amount: 500, uid: "m", name: "まさゆき", now: 1, payer: "z", categoryOf: (l) => l.category, splitFor: () => ({ mode: "default" }) };
+  const t = C.inboxTxns(it, base);
+  assert.deepEqual(t.map((x) => [x.id, x.category, x.amount, x.receiptId]), [["jcb-1", "DAILY", 300, "jcb-1"], ["jcb-1-2", "FOOD", 200, "jcb-1"]]);
+  assert.equal(t[0].payment, "クレジットカード"); assert.equal(t[0].paidBy, "z"); assert.equal(t[0].store, "ローソン");
+  assert.match(t[0].memo, /JCBカード（自動取り込み） \/ 洗剤/);
+  const mine = C.inboxTxns(it, { ...base, useLines: false, onlyMe: true, special: true });
+  assert.deepEqual([mine[0].onlyMe, mine[0].special, mine[0].paidBy, mine[0].split.mode], [true, true, "m", "payer"]);
+  const biz = C.inboxTxns(it, { ...base, useLines: false, business: true, special: true, onlyMe: true });
+  assert.deepEqual([biz[0].business, biz[0].special, biz[0].onlyMe, biz[0].split.mode], [true, false, false, "payer"]);
+  const refund = C.inboxTxns(item({ kind: "refund", amount: 800 }), { ...base, useLines: false, amount: 800 });
+  assert.equal(refund[0].amount, -800); assert.match(refund[0].memo, /^返金/);
+  assert.equal(C.inboxTxns(item({ kind: "income", amount: 100 }), { ...base, category: "POINT_CASHBACK", amount: 100 })[0].isIncome, true);
+  assert.equal(C.chargeSource("ﾓﾊﾞｲﾙｽｲｶ"), "ic"); assert.equal(C.chargeSource("PAYPAY"), "paypay"); assert.equal(C.chargeSource("ローソン"), null);
+});
+
+test("確認待ち：登録済みの候補（外貨は±5%）", () => {
+  const it = item({ amount: 16480, date: D(2026, 12, 10) });
+  const txns = [
+    { id: "r1", amount: 10000, date: D(2026, 12, 9), receiptId: "R", store: "A" }, { id: "r2", amount: 6480, date: D(2026, 12, 9), receiptId: "R", store: "A" },
+    { id: "eu", amount: 16200, date: D(2026, 12, 6), currency: "EUR", foreignAmount: 100, store: "Paris cafe" },
+    { id: "far", amount: 16200, date: D(2026, 11, 20), currency: "EUR", foreignAmount: 100, store: "old" },
+    { id: "auto", amount: 16480, date: D(2026, 12, 10), source: "smbc" },
+  ];
+  const m = C.receiptMatches(it, txns);
+  assert.deepEqual(m.map((x) => x.ids.join("+")), ["r1+r2", "eu"]);
+  assert.equal(m[1].foreign, true);
+});
+
+test("予算を超えた段階", () => {
+  assert.equal(C.budgetCrossing(7000, 8500, 10000), 80);
+  assert.equal(C.budgetCrossing(9000, 10500, 10000), 100);
+  assert.equal(C.budgetCrossing(8500, 9000, 10000), null);
+  assert.equal(C.budgetCrossing(7000, 12000, 10000), 100);
+  assert.equal(C.budgetCrossing(0, 100, 0), null);
+});
+
+test("会社経費の精算書", () => {
+  const cats = new C.Categories([]);
+  const tx = [
+    { id: "1", amount: 14000, category: "TRANSPORT", date: D(2026, 12, 3), store: "JR東海", business: true, payment: "クレジットカード", paidBy: "m" },
+    { id: "2", amount: 8000, category: "HOUSING", date: D(2026, 12, 2), store: "スーパーホテル, 甲府", business: true, reimbursed: true, paidBy: "m" },
+    { id: "3", amount: 500, category: "FOOD", date: D(2026, 12, 2), store: "ローソン" },
+    { id: "4", amount: 9000, category: "TRANSPORT", date: D(2026, 11, 30), store: "JR", business: true },
+  ];
+  const inc = [{ id: "t1", amount: 3500, category: "TRIP_ALLOWANCE", date: D(2026, 12, 2), isIncome: true, source: "trip" }, { id: "t2", amount: 3500, category: "TRIP_ALLOWANCE", date: D(2026, 12, 3), isIncome: true }];
+  const r = C.expenseReport(tx, inc, "2026-12");
+  assert.deepEqual(r.rows.map((t) => t.id), ["2", "1"]);
+  assert.deepEqual([r.total, r.unpaid, r.tripDays, r.tripTotal], [22000, 14000, 2, 7000]);
+  const csv = C.expenseCsv(r, cats, () => "まさゆき");
+  assert.ok(csv.startsWith("﻿日付,店名・内容"));
+  assert.match(csv, /"スーパーホテル, 甲府"/);
+  assert.match(csv, /合計,,,22000/);
+  assert.match(csv, /2日分,,,7000/);
+});
+
+test("年払いの予定と積立", () => {
+  const today = new Date(2026, 11, 8);
+  assert.equal(C.ymd(C.annualNext({ month: 5, day: 31 }, today)), "2027-05-31");
+  assert.equal(C.ymd(C.annualNext({ month: 12, day: 8 }, today)), "2026-12-08");
+  assert.equal(C.ymd(C.annualNext({ month: 2, day: 31 }, today)), "2027-02-28");
+  const items = [{ name: "自動車税", amount: 36000, month: 5, day: 31 }, { name: "Amazonプライム", amount: 5900, month: 12, day: 20 }, { name: "止めた", amount: 9999, month: 1, day: 1, active: false }];
+  const p = C.annualPlan(items, today);
+  assert.deepEqual(p.byMonth.map((m) => [m.month, m.total]), [["2026-12", 5900], ["2027-05", 36000]]);
+  assert.equal(p.yearly, 41900); assert.equal(p.level, 3492);
+  assert.equal(p.need, Math.ceil(5900 / 1 + 36000 / 6));
+  const txns = [
+    { id: "1", amount: 36000, store: "自動車税（種別割）", date: D(2026, 5, 20), category: "TRANSPORT" },
+    { id: "2", amount: 12000, store: "あいおい損保", date: D(2025, 9, 1), category: "OTHER" }, { id: "3", amount: 12500, store: "あいおい損保", date: D(2026, 9, 1), category: "OTHER" },
+    { id: "4", amount: 800, store: "NHK", date: D(2026, 6, 1), category: "COMM" },
+  ];
+  // 2年ごと（車検）：次に払う年に合わせ、1年あたりは半分
+  const shaken = { name: "車検", amount: 98000, month: 9, day: 15, every: 2, startYear: 2028 };
+  assert.equal(C.ymd(C.annualNext(shaken, today)), "2028-09-15");
+  assert.equal(C.ymd(C.annualNext({ ...shaken, startYear: 2026 }, today)), "2028-09-15");
+  assert.equal(C.ymd(C.annualNext({ ...shaken, startYear: 2027 }, today)), "2027-09-15");
+  const p2 = C.annualPlan([...items, shaken], today);
+  assert.equal(p2.yearly, 41900 + 49000);
+  assert.equal(p2.byMonth.length, 2);
+  assert.equal(p2.need, Math.ceil(5900 / 1 + 36000 / 6 + 98000 / 22));
+  const c = C.annualCandidates(txns, [], today);
+  assert.deepEqual(c.map((x) => [x.name, x.month]), [["自動車税（種別割）", 5], ["あいおい損保", 9]]);
+  assert.equal(C.annualCandidates(txns, [{ name: "自動車税（種別割）", amount: 1, month: 1 }], today).length, 1);
+});
+
+test("住宅ローン", () => {
+  assert.equal(Math.round(C.loanPayment(40_000_000, 3.85, 420)), 173529);
+  assert.equal(Math.round(C.loanPayment(1_200_000, 0, 12)), 100000);
+  const s = C.loanSchedule(40_000_000, 35, [{ fromYear: 0, rate: 1.25 }, { fromYear: 5, rate: 2.25 }]);
+  assert.equal(s.months.length, 420);
+  assert.equal(s.months.at(-1).balance, 0);
+  assert.ok(s.months[60].payment > s.months[59].payment);
+  assert.equal(s.max, s.months[60].payment);
+  const cmp = C.mortgageCompare({ loan: 40_000_000, years: 35, fixedRate: 3.85, variableRate: 1.25 });
+  assert.equal(cmp.variable.length, 3);
+  assert.ok(cmp.variable[0].total < cmp.variable[1].total && cmp.variable[1].total < cmp.variable[2].total);
+  assert.ok(cmp.fixed.first > cmp.variable[0].first);
+  const pts = C.lifePlan(1_000_000, 100_000, "2027-01", 4, [], {});
+  const h = C.withHouse(pts, { buyMonth: "2027-02", down: 300_000, costs: 200_000, rent: 90_000, upkeep: 10_000 }, { months: [{ payment: 120_000 }, { payment: 120_000 }, { payment: 120_000 }] });
+  assert.deepEqual(h.map((p) => p.balance), [1_000_000, 600_000, 660_000, 720_000, 780_000]);
+  assert.match(h[1].events.join(), /家の購入/);
+});
+
+test("商品の検索と値段の比較", () => {
+  const rec = [
+    { store: "オーケー", date: D(2026, 11, 1), items: [{ name: "明治おいしい牛乳", price: 238 }, { name: "卵", price: 258 }] },
+    { store: "まいばすけっと", date: D(2026, 11, 20), items: [{ name: "明治おいしい牛乳", price: 268 }] },
+    { store: "オーケー", date: D(2026, 12, 5), items: [{ name: "明治おいしい牛乳", price: 248 }] },
+  ];
+  const rows = C.itemSearch(rec, "ぎゅうにゅう");
+  assert.equal(rows.length, 0);
+  const r2 = C.itemSearch(rec, "牛乳");
+  assert.deepEqual(r2.map((r) => r.price), [248, 268, 238]);
+  const s = C.priceSummary(r2);
+  assert.equal(s.cheapest.store, "オーケー"); assert.equal(s.cheapest.min, 238); assert.equal(s.stores[0].latest.price, 248);
+  assert.deepEqual(s.changes.map((c) => c.diff), [-20]);
+});
+
+test("外貨", () => {
+  assert.equal(C.toYen(12.5, 163.21), 2040);
+  assert.equal(C.toYen(100, 160, 1.63), 16261);
+  assert.equal(C.rateFromJson({ amount: 1, base: "EUR", date: "2026-12-07", rates: { JPY: 163.2 } }), 163.2);
+  assert.equal(C.rateFromJson({}), null);
+  assert.equal(C.rateUrl("EUR", "2026-12-08"), "https://api.frankfurter.dev/v1/2026-12-08?base=EUR&symbols=JPY");
+  const ev = [{ id: "h", name: "新婚旅行", start: "2027-05-02", end: "2027-05-09" }, { id: "x", name: "終わった", start: "2027-05-01", end: "2027-05-30", closed: true }];
+  assert.equal(C.eventForDate(ev, "2027-05-05")?.id, "h");
+  assert.equal(C.eventForDate(ev, "2027-05-10"), null);
+  assert.equal(C.isForeign({ currency: "JPY" }), false);
+});
+
+test("明細のCSV", () => {
+  const cats = new C.Categories([]);
+  const csv = C.txCsv([{ amount: 100, category: "FOOD", date: D(2026, 12, 2), store: "A", isIncome: false, splitMode: "even", onlyMe: true, currency: "EUR", foreignAmount: 1 },
+    { amount: 300000, category: "SALARY", date: D(2026, 12, 1), store: "会社", isIncome: true }], cats, () => "まさゆき");
+  const lines = csv.slice(1).trim().split("\r\n");
+  assert.equal(lines.length, 3);
+  assert.match(lines[1], /^2026\/12\/01,収入,給与,300000/);
+  assert.match(lines[2], /^2026\/12\/02,支出,食費,100,A,,,まさゆき,半分ずつ,,,○,,EUR 1/);
+});

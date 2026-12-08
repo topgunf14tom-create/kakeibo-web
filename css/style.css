@@ -282,3 +282,20 @@ input[type="color"] { width: 100%; height: 42px; padding: 2px; }
 .divbars em { font-style: normal; font-size: 10px; color: var(--muted); margin-top: 2px; }
 .hold-amt { display: flex; flex-direction: column; align-items: flex-end; padding-right: 14px; white-space: nowrap; }
 .hold-amt b { font-weight: 600; }
+
+/* 印刷（会社経費の精算書）：#app を隠し、#printArea だけを紙に出す */
+#printArea { display: none; }
+@media print {
+  body > *:not(#printArea) { display: none !important; }
+  #printArea { display: block; color: #222; background: #fff; font-family: sans-serif; }
+  #printArea h1 { font-size: 20px; margin: 0 0 4px; }
+  #printArea h2 { font-size: 15px; margin: 18px 0 0; }
+  #printArea p { margin: 2px 0; font-size: 12px; color: #555; }
+  #printArea table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 12px; }
+  #printArea th, #printArea td { border: 1px solid #bbb; padding: 4px 6px; text-align: left; }
+  #printArea .n { text-align: right; }
+  #printArea tfoot td { font-weight: 700; }
+}
+.check2 { align-items: flex-start; gap: 10px; }
+.check2 input { margin-top: 4px; flex: none; }
+.wrapbtn { white-space: normal; text-align: left; width: 100%; line-height: 1.4; }
